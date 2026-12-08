@@ -1,0 +1,40 @@
+# Job da arquitetura Medallion: Bronze -> Silver -> Gold
+# Os notebooks rodam em computação serverless (environment_version = "6" no cabeçalho de cada notebook).
+resources:
+  jobs:
+    camara_deputados_medallion:
+      name: camara_deputados_medallion
+
+      # Parâmetros de job: repassados como widgets para os notebooks
+      parameters:
+        - name: ano
+          default: ${var.ano}
+        - name: mes
+          default: ${var.mes}
+        - name: extrair
+          default: ${var.extrair}
+
+      # Execução mensal (dia 5, 06:00 BRT). Em target dev o agendamento fica pausado automaticamente.
+      schedule:
+        quartz_cron_expression: "0 0 6 5 * ?"
+        timezone_id: America/Sao_Paulo
+        pause_status: UNPAUSED
+
+      max_concurrent_runs: 1
+
+      tasks:
+        - task_key: bronze_ingestao
+          notebook_task:
+            notebook_path: ../src/01_bronze_ingestao.py
+
+        - task_key: silver
+          depends_on:
+            - task_key: bronze_ingestao
+          notebook_task:
+            notebook_path: ../src/02_silver.py
+
+        - task_key: gold
+          depends_on:
+            - task_key: silver
+          notebook_task:
+            notebook_path: ../src/03_gold.py
