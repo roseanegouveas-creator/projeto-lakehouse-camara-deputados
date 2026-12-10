@@ -16,7 +16,7 @@
 # MAGIC | Bronze | `camara_deputados.bronze.despesas_ceap_raw` |
 # MAGIC | Checkpoint | `/Volumes/camara_deputados/bronze/checkpoints/despesas_ceap_raw` |
 # MAGIC
-# MAGIC Este notebook executa somente a camada Bronze. Ele consulta a API, salva as respostas JSON originais na Landing e usa Auto Loader para criar/alimentar a tabela Bronze.
+# MAGIC Este notebook executa somente a camada Bronze. Com `extrair=sim`, consulta a API e salva apenas snapshots novos ou revisados na Landing; com `extrair=nao`, pula a API e processa arquivos ainda não identificados pelo checkpoint do Auto Loader.
 # MAGIC
 # MAGIC A tabela Bronze mantém a estrutura de resposta da API (`dados` e `links`) sem normalizar as despesas. A abertura de `dados` em uma linha por despesa e a padronização dos campos ficam para a Silver.
 
@@ -24,7 +24,8 @@
 
 import os
 import time
-from datetime import datetime, timezone
+import json
+import hashlib
 from urllib.parse import urlparse, parse_qs
 
 import requests
@@ -79,13 +80,9 @@ if MES != "todos" and MES not in [f"{m:02d}" for m in range(1, 13)]:
 
 MESES = list(range(1, 13)) if MES == "todos" else [int(MES)]
 
-# Identificador de execução: cada extração gera novos arquivos, preservando snapshots anteriores.
-RUN_ID = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-
 print(f"Ano: {ANO}")
 print(f"Mês: {MES}")
 print(f"Extrair da API: {EXTRAIR}")
-print(f"Run ID: {RUN_ID}")
 print(f"Landing: {LANDING_BASE}")
 print(f"Tabela Bronze: {TABELA}")
 
@@ -186,14 +183,56 @@ def obter_todos_os_deputados(ano):
 # MAGIC
 # MAGIC Para cada deputado e mês, consultamos `/deputados/{id}/despesas`. Cada página retornada é salva como JSON original, sem transformar os campos.
 # MAGIC
-# MAGIC O caminho contém ano, mês, deputado, execução e página. O `RUN_ID` evita sobrescrever arquivos de uma execução anterior; assim, uma nova extração do mesmo período gera novos arquivos que o Auto Loader poderá identificar.
+# MAGIC O caminho contém ano, mês, deputado, página e hash SHA-256 do conteúdo. Se a resposta da API for idêntica à que já está na Landing, o arquivo não é gravado novamente. Se o conteúdo mudar, um novo snapshot imutável é criado.
 
 # COMMAND ----------
 
 def salvar_resposta_json(conteudo, caminho):
+    """Salva o JSON original somente quando o snapshot ainda não existe."""
     os.makedirs(os.path.dirname(caminho), exist_ok=True)
     with open(caminho, "wb") as arquivo:
         arquivo.write(conteudo)
+
+
+def calcular_hash_snapshot(payload):
+    """Gera hash estável do conteúdo JSON, ignorando diferenças de formatação."""
+    conteudo_canonico = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(conteudo_canonico).hexdigest()
+
+
+def snapshot_ja_existe(pasta_deputado, pagina, hash_atual):
+    """
+    Verifica o snapshot no padrão novo e também arquivos do padrão antigo
+    (run_id=.../pagina=NNNN.json), evitando duplicar a carga já existente.
+    """
+    nome_novo = f"pagina={pagina:04d}_{hash_atual}.json"
+    caminho_novo = os.path.join(pasta_deputado, nome_novo)
+
+    if os.path.exists(caminho_novo):
+        return True
+
+    if not os.path.exists(pasta_deputado):
+        return False
+
+    nome_legado = f"pagina={pagina:04d}.json"
+
+    for raiz, _, arquivos in os.walk(pasta_deputado):
+        for nome_arquivo in arquivos:
+            if nome_arquivo == nome_legado:
+                caminho_legado = os.path.join(raiz, nome_arquivo)
+                with open(caminho_legado, "r", encoding="utf-8") as arquivo:
+                    payload_existente = json.load(arquivo)
+
+                if calcular_hash_snapshot(payload_existente) == hash_atual:
+                    return True
+
+    return False
+
 
 def extrair_despesas_deputado_mes(deputado_id, ano, mes):
     url = f"{BASE_URL}/deputados/{deputado_id}/despesas"
@@ -204,7 +243,8 @@ def extrair_despesas_deputado_mes(deputado_id, ano, mes):
         "pagina": 1
     }
 
-    paginas_salvas = 0
+    snapshots_novos = 0
+    snapshots_inalterados = 0
     despesas_recebidas = 0
     pagina_numero = 1
 
@@ -215,13 +255,22 @@ def extrair_despesas_deputado_mes(deputado_id, ano, mes):
 
         # Não cria arquivo para páginas sem despesas.
         if dados:
-            caminho = (
+            hash_snapshot = calcular_hash_snapshot(payload)
+            pasta_deputado = (
                 f"{LANDING_BASE}/ano={ano}/mes={mes:02d}/"
-                f"deputado_id={deputado_id}/run_id={RUN_ID}/"
-                f"pagina={pagina_numero:04d}.json"
+                f"deputado_id={deputado_id}/"
             )
-            salvar_resposta_json(resposta.content, caminho)
-            paginas_salvas += 1
+            caminho = (
+                f"{pasta_deputado}"
+                f"pagina={pagina_numero:04d}_{hash_snapshot}.json"
+            )
+
+            if snapshot_ja_existe(pasta_deputado, pagina_numero, hash_snapshot):
+                snapshots_inalterados += 1
+            else:
+                salvar_resposta_json(resposta.content, caminho)
+                snapshots_novos += 1
+
             despesas_recebidas += len(dados)
 
         proximo = next(
@@ -235,7 +284,7 @@ def extrair_despesas_deputado_mes(deputado_id, ano, mes):
         pagina_numero += 1
         time.sleep(PAUSA_ENTRE_REQUISICOES)
 
-    return paginas_salvas, despesas_recebidas
+    return snapshots_novos, snapshots_inalterados, despesas_recebidas
 
 # COMMAND ----------
 
@@ -255,7 +304,8 @@ if EXTRAIR:
     resumo_extracao = []
 
     for mes_atual in MESES:
-        total_paginas = 0
+        total_snapshots_novos = 0
+        total_snapshots_inalterados = 0
         total_despesas = 0
         falhas = []
 
@@ -265,12 +315,13 @@ if EXTRAIR:
             deputado_id = int(deputado["id"])
 
             try:
-                paginas, despesas = extrair_despesas_deputado_mes(
+                novos, inalterados, despesas = extrair_despesas_deputado_mes(
                     deputado_id,
                     ANO,
                     mes_atual
                 )
-                total_paginas += paginas
+                total_snapshots_novos += novos
+                total_snapshots_inalterados += inalterados
                 total_despesas += despesas
 
             except Exception as erro:
@@ -286,14 +337,17 @@ if EXTRAIR:
         resumo_extracao.append({
             "ano": ANO,
             "mes": mes_atual,
-            "paginas_salvas": total_paginas,
-            "despesas_recebidas": total_despesas,
+            "snapshots_novos": total_snapshots_novos,
+            "snapshots_inalterados": total_snapshots_inalterados,
+            "despesas_consultadas": total_despesas,
             "deputados_com_falha": len(falhas)
         })
 
         print(
             f"Concluído {ANO}-{mes_atual:02d}: "
-            f"{total_despesas} despesas em {total_paginas} arquivos."
+            f"{total_despesas} despesas consultadas | "
+            f"{total_snapshots_novos} snapshots novos | "
+            f"{total_snapshots_inalterados} snapshots já existentes."
         )
 
         if falhas:
@@ -412,7 +466,7 @@ display(
 # MAGIC - Esta tabela é Bronze: preserva a resposta original da API e não representa ainda uma linha por despesa.
 # MAGIC - A API limita a quantidade de itens por página a 100; o notebook segue a paginação pelos links `next`.
 # MAGIC - Para `mes=todos`, a extração é feita mês a mês.
-# MAGIC - Uma nova extração gera um novo `RUN_ID` e novos arquivos, preservando snapshots anteriores na Landing.
-# MAGIC - O Auto Loader processa arquivos novos. Não apague o checkpoint para uma execução comum: isso pode fazer os arquivos serem lidos novamente.
+# MAGIC - O hash SHA-256 evita gravar novamente snapshots idênticos. Alterações no conteúdo geram novos arquivos, preservando snapshots anteriores na Landing.
+# MAGIC - O Auto Loader processa somente arquivos ainda não registrados no checkpoint. Não apague o checkpoint para uma execução comum: isso pode fazer os arquivos serem lidos novamente.
 # MAGIC - A lista de deputados é consultada com `dataInicio` e `dataFim` do ano escolhido para incluir parlamentares que exerceram mandato naquele intervalo, não apenas os atuais.
 # MAGIC - O total de despesas é conferido pelo número de itens presentes nos arrays `dados` das respostas carregadas. A validação de consistência detalhada e as regras de qualidade serão aprofundadas nas próximas etapas do projeto.

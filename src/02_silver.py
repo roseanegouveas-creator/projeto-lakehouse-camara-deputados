@@ -137,107 +137,21 @@ for coluna, comentario in comentarios.items():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 3. Leitura da Bronze e seleção do período
+# MAGIC ## 3. Processamento incremental da Bronze
 # MAGIC
-# MAGIC O array `dados` é explodido para gerar uma linha por despesa. O deputado é recuperado do caminho de origem (`deputado_id=...`).
+# MAGIC A leitura usa Structured Streaming sobre a tabela Delta Bronze. O checkpoint registra
+# MAGIC o avanço da leitura: na primeira execução, os dados já existentes são processados;
+# MAGIC nas próximas, somente novas linhas adicionadas à Bronze são entregues ao notebook.
+# MAGIC
+# MAGIC A ingestão incremental da Landing continua sendo responsabilidade do Auto Loader no
+# MAGIC notebook Bronze. Este checkpoint é independente e controla o avanço Bronze → Silver.
 
 # COMMAND ----------
 
-bronze = spark.table(TABELA_BRONZE).filter(F.col("ano") == ANO)
-
-if MES != "todos":
-    bronze = bronze.filter(F.col("mes") == int(MES))
-
-despesas_raw = (
-    bronze
-    .select(
-        F.explode("dados").alias("d"),
-        F.col("_ingested_at"),
-        F.col("_source_file")
-    )
-    .select(
-        F.regexp_extract("_source_file", r"deputado_id=(\d+)", 1).alias("id_deputado"),
-        F.col("d.ano").cast("int").alias("ano"),
-        F.col("d.mes").cast("int").alias("mes"),
-        F.trim(F.col("d.cnpjCpfFornecedor")).alias("documento_fornecedor"),
-        F.trim(F.col("d.codDocumento")).alias("codigo_documento"),
-        F.col("d.codLote").cast("string").alias("codigo_lote"),
-        F.col("d.codTipoDocumento").cast("int").alias("codigo_tipo_documento"),
-        F.to_date(F.to_timestamp("d.dataDocumento")).alias("data_documento"),
-        F.trim(F.col("d.nomeFornecedor")).alias("nome_fornecedor"),
-        F.trim(F.col("d.numDocumento")).alias("numero_documento"),
-        F.trim(F.col("d.numRessarcimento")).alias("numero_ressarcimento"),
-        F.col("d.parcela").cast("int").alias("parcela"),
-        F.trim(F.col("d.tipoDespesa")).alias("tipo_despesa"),
-        F.trim(F.col("d.tipoDocumento")).alias("tipo_documento"),
-        F.trim(F.col("d.urlDocumento")).alias("url_documento"),
-        F.col("d.valorDocumento").cast("decimal(18,2)").alias("valor_documento"),
-        F.col("d.valorGlosa").cast("decimal(18,2)").alias("valor_glosa"),
-        F.col("d.valorLiquido").cast("decimal(18,2)").alias("valor_liquido"),
-        F.col("_ingested_at").alias("_observado_em"),
-        F.col("_source_file").alias("_arquivo_origem")
-    )
+# O checkpoint deve ficar em um caminho persistente de Volume do Unity Catalog.
+CHECKPOINT_SILVER = (
+    f"/Volumes/{CATALOGO}/bronze/checkpoints/despesas_ceap_silver"
 )
-
-# Strings vazias passam a NULL; não inventamos valores para campos ausentes.
-colunas_texto = [
-    "id_deputado", "documento_fornecedor", "codigo_documento",
-    "codigo_lote", "nome_fornecedor", "numero_documento",
-    "numero_ressarcimento", "tipo_despesa", "tipo_documento",
-    "url_documento"
-]
-
-for coluna in colunas_texto:
-    despesas_raw = despesas_raw.withColumn(
-        coluna,
-        F.when(F.length(F.trim(F.col(coluna))) == 0, F.lit(None))
-         .otherwise(F.trim(F.col(coluna)))
-    )
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## 4. Regras de qualidade e escopo
-# MAGIC
-# MAGIC - Registros sem `id_deputado`, ano ou mês válido não entram na Silver.
-# MAGIC - Campos opcionais, como documento do fornecedor e URL, podem permanecer NULL.
-# MAGIC - Valores negativos não são descartados: a inspeção encontrou valores negativos informados pela própria API.
-# MAGIC - Não removemos despesas apenas porque `data_documento` está NULL.
-# MAGIC - Não aplicamos a regra `valor_liquido = valor_documento - valor_glosa` como bloqueio, pois os dados observados incluem ajustes/valores negativos que precisam ser preservados e investigados.
-
-# COMMAND ----------
-
-total_lido = despesas_raw.count()
-
-invalidos = despesas_raw.filter(
-    F.col("id_deputado").isNull() |
-    (F.col("ano").isNull()) |
-    (F.col("mes").isNull()) |
-    (~F.col("mes").between(1, 12))
-)
-
-total_invalidos = invalidos.count()
-
-despesas_validas = despesas_raw.filter(
-    F.col("id_deputado").isNotNull() &
-    F.col("ano").isNotNull() &
-    F.col("mes").between(1, 12)
-)
-
-print(f"Despesas lidas da Bronze: {total_lido}")
-print(f"Registros fora do escopo Silver: {total_invalidos}")
-print(f"Registros elegíveis antes da deduplicação: {despesas_validas.count()}")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## 5. Chave de conteúdo e deduplicação exata
-# MAGIC
-# MAGIC Não foi identificado um ID imutável da despesa nem um timestamp de atualização da fonte nos campos disponíveis. `chave_registro` é, portanto, um fingerprint do conteúdo de negócio. Isso elimina somente repetições exatamente iguais e permite reexecutar o MERGE sem inserir novamente o mesmo conteúdo.
-# MAGIC
-# MAGIC Se a Câmara alterar algum campo de uma despesa, o fingerprint muda e o novo conteúdo será inserido como nova versão observada. A tabela não consegue, com os campos atuais, afirmar que essa nova versão substitui uma linha anterior.
-
-# COMMAND ----------
 
 colunas_negocio = [
     "id_deputado", "ano", "mes", "documento_fornecedor",
@@ -248,80 +162,150 @@ colunas_negocio = [
     "valor_glosa", "valor_liquido"
 ]
 
-despesas_com_hash = despesas_validas.withColumn(
-    "chave_registro",
-    F.sha2(
-        F.to_json(
-            F.struct(*[F.col(c).alias(c) for c in colunas_negocio]),
-            options={"ignoreNullFields": "false"}
-        ),
-        256
-    )
-)
-
-janela = Window.partitionBy("chave_registro").orderBy(
-    F.col("_observado_em").desc_nulls_last(),
-    F.col("_arquivo_origem").desc_nulls_last()
-)
-
-despesas_deduplicadas = (
-    despesas_com_hash
-    .withColumn("_rn", F.row_number().over(janela))
-    .filter(F.col("_rn") == 1)
-    .drop("_rn")
-)
-
-print(f"Registros após deduplicação: {despesas_deduplicadas.count()}")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## 6. Validação da chave no lote
-# MAGIC
-# MAGIC A chave deve ser única no conjunto preparado para o MERGE.
-
-# COMMAND ----------
-
-total_chaves = despesas_deduplicadas.select("chave_registro").distinct().count()
-total_preparado = despesas_deduplicadas.count()
-
-if total_chaves != total_preparado:
-    raise RuntimeError("A chave_registro não está única no lote preparado.")
-
-if despesas_deduplicadas.filter(F.col("chave_registro").isNull()).limit(1).count() > 0:
-    raise RuntimeError("Existem registros sem chave_registro.")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## 7. MERGE na Silver
-# MAGIC
-# MAGIC O MERGE usa a impressão digital do conteúdo como chave. Quando o mesmo conteúdo já existe, não cria outra linha. Como não há versão de origem, não atualizamos os campos de negócio com base em `_observado_em`; esse campo registra somente quando o dado foi observado na Bronze.
-
-# COMMAND ----------
-
 colunas_silver = [field.name for field in schema_silver.fields]
-
-lote_silver = despesas_deduplicadas.select(*colunas_silver)
-lote_silver.createOrReplaceTempView("vw_despesas_silver_lote")
-
 lista_colunas = ", ".join(colunas_silver)
 lista_valores = ", ".join([f"s.{c}" for c in colunas_silver])
+updates = ", ".join(
+    [f"t.{c} = s.{c}" for c in colunas_silver if c != "chave_registro"]
+)
 
-updates = ", ".join([f"t.{c} = s.{c}" for c in colunas_silver if c != "chave_registro"])
+def processar_lote_silver(batch_df, batch_id):
+    """Transforma e aplica na Silver somente as linhas do micro-lote recebido."""
+    if batch_df.isEmpty():
+        print(f"Micro-lote {batch_id}: sem registros.")
+        return
 
-spark.sql(f"""
-MERGE INTO {TABELA_SILVER} AS t
-USING vw_despesas_silver_lote AS s
-ON t.chave_registro = s.chave_registro
-WHEN MATCHED AND s._observado_em > t._observado_em THEN
-  UPDATE SET {updates}
-WHEN NOT MATCHED THEN
-  INSERT ({lista_colunas})
-  VALUES ({lista_valores})
-""")
+    despesas_raw = (
+        batch_df
+        .select(
+            F.explode("dados").alias("d"),
+            F.col("_ingested_at"),
+            F.col("_source_file")
+        )
+        .select(
+            F.regexp_extract("_source_file", r"deputado_id=(\d+)", 1).alias("id_deputado"),
+            F.col("d.ano").cast("int").alias("ano"),
+            F.col("d.mes").cast("int").alias("mes"),
+            F.trim(F.col("d.cnpjCpfFornecedor")).alias("documento_fornecedor"),
+            F.trim(F.col("d.codDocumento")).alias("codigo_documento"),
+            F.col("d.codLote").cast("string").alias("codigo_lote"),
+            F.col("d.codTipoDocumento").cast("int").alias("codigo_tipo_documento"),
+            F.to_date(F.to_timestamp("d.dataDocumento")).alias("data_documento"),
+            F.trim(F.col("d.nomeFornecedor")).alias("nome_fornecedor"),
+            F.trim(F.col("d.numDocumento")).alias("numero_documento"),
+            F.trim(F.col("d.numRessarcimento")).alias("numero_ressarcimento"),
+            F.col("d.parcela").cast("int").alias("parcela"),
+            F.trim(F.col("d.tipoDespesa")).alias("tipo_despesa"),
+            F.trim(F.col("d.tipoDocumento")).alias("tipo_documento"),
+            F.trim(F.col("d.urlDocumento")).alias("url_documento"),
+            F.col("d.valorDocumento").cast("decimal(18,2)").alias("valor_documento"),
+            F.col("d.valorGlosa").cast("decimal(18,2)").alias("valor_glosa"),
+            F.col("d.valorLiquido").cast("decimal(18,2)").alias("valor_liquido"),
+            F.col("_ingested_at").alias("_observado_em"),
+            F.col("_source_file").alias("_arquivo_origem")
+        )
+    )
 
-print(f"MERGE concluído em {TABELA_SILVER}")
+    # Strings vazias passam a NULL; não inventamos valores para campos ausentes.
+    for coluna in [
+        "id_deputado", "documento_fornecedor", "codigo_documento",
+        "codigo_lote", "nome_fornecedor", "numero_documento",
+        "numero_ressarcimento", "tipo_despesa", "tipo_documento",
+        "url_documento"
+    ]:
+        despesas_raw = despesas_raw.withColumn(
+            coluna,
+            F.when(F.length(F.trim(F.col(coluna))) == 0, F.lit(None))
+             .otherwise(F.trim(F.col(coluna)))
+        )
+
+    total_lido = despesas_raw.count()
+
+    despesas_validas = despesas_raw.filter(
+        F.col("id_deputado").isNotNull() &
+        F.col("ano").isNotNull() &
+        F.col("mes").between(1, 12)
+    )
+
+    total_validas = despesas_validas.count()
+    total_invalidos = total_lido - total_validas
+
+    despesas_com_hash = despesas_validas.withColumn(
+        "chave_registro",
+        F.sha2(
+            F.to_json(
+                F.struct(*[F.col(c).alias(c) for c in colunas_negocio]),
+                options={"ignoreNullFields": "false"}
+            ),
+            256
+        )
+    )
+
+    janela = Window.partitionBy("chave_registro").orderBy(
+        F.col("_observado_em").desc_nulls_last(),
+        F.col("_arquivo_origem").desc_nulls_last()
+    )
+
+    despesas_deduplicadas = (
+        despesas_com_hash
+        .withColumn("_rn", F.row_number().over(janela))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+    )
+
+    total_preparado = despesas_deduplicadas.count()
+    total_chaves = despesas_deduplicadas.select("chave_registro").distinct().count()
+
+    if total_chaves != total_preparado:
+        raise RuntimeError(
+            f"Micro-lote {batch_id}: chave_registro não está única."
+        )
+
+    if despesas_deduplicadas.filter(
+        F.col("chave_registro").isNull()
+    ).limit(1).count() > 0:
+        raise RuntimeError(
+            f"Micro-lote {batch_id}: existem registros sem chave_registro."
+        )
+
+    lote_silver = despesas_deduplicadas.select(*colunas_silver)
+    lote_silver.createOrReplaceTempView("vw_despesas_silver_lote")
+
+    spark.sql(f"""
+        MERGE INTO {TABELA_SILVER} AS t
+        USING vw_despesas_silver_lote AS s
+        ON t.chave_registro = s.chave_registro
+        WHEN MATCHED AND s._observado_em > t._observado_em THEN
+          UPDATE SET {updates}
+        WHEN NOT MATCHED THEN
+          INSERT ({lista_colunas})
+          VALUES ({lista_valores})
+    """)
+
+    print(
+        f"Micro-lote {batch_id} concluído | "
+        f"Lidos: {total_lido} | "
+        f"Inválidos: {total_invalidos} | "
+        f"Válidos: {total_validas} | "
+        f"Após deduplicação: {total_preparado}"
+    )
+
+# A leitura em streaming mantém o estado entre execuções por meio do checkpoint.
+bronze_stream = spark.readStream.table(TABELA_BRONZE)
+
+consulta_silver = (
+    bronze_stream.writeStream
+    .foreachBatch(processar_lote_silver)
+    .option("checkpointLocation", CHECKPOINT_SILVER)
+    .trigger(availableNow=True)
+    .start()
+)
+
+consulta_silver.awaitTermination()
+
+print("Processamento incremental Bronze → Silver concluído.")
+
+# COMMAND ----------
 
 # COMMAND ----------
 
@@ -376,10 +360,10 @@ display(dq_df)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 10. Teste de idempotência
+# MAGIC ## 10. Teste de incrementalidade e idempotência
 # MAGIC
-# MAGIC Execute novamente o notebook com os mesmos parâmetros. O total da Silver deve permanecer igual, pois o MERGE reconhece as mesmas chaves de conteúdo. Registre o total antes e depois para comprovar o resultado.
+# MAGIC Execute o notebook novamente sem adicionar dados à Bronze: o checkpoint não deve entregar novos registros. Depois, adicione um novo arquivo à Landing, execute Bronze e Silver e confirme que somente os novos registros avançaram. O MERGE continua protegendo contra repetições de conteúdo.
 
 # COMMAND ----------
 
-print("Silver pronta. Para testar idempotência, execute novamente com os mesmos parâmetros e compare a contagem acima.")
+print("Silver pronta. Confira os logs dos micro-lotes e a contagem do período para validar a incrementalidade.")
