@@ -17,18 +17,15 @@ variables:
     description: Consultar a API na camada Bronze (sim ou nao)
     default: "sim"
 
+
 targets:
   dev:
-    # Modo desenvolvimento: recursos prefixados com [dev <usuario>] e agendamentos pausados
     mode: development
     default: true
-    workspace:
-      host: https://dbc-4f3d6350-3b3b.cloud.databricks.com
 
   prod:
     mode: production
     workspace:
-      host: https://dbc-4f3d6350-3b3b.cloud.databricks.com
       root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
     permissions:
       - user_name: ${workspace.current_user.userName}
